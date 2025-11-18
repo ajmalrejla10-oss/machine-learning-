@@ -1,0 +1,162 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.cluster import KMeans
+from sklearn.preprocessing import StandardScaler
+import warnings
+from sklearn.metrics import silhouette_score, davies_bouldin_score
+from sklearn.decomposition import PCA
+from sklearn.cluster import DBSCAN
+
+warnings.filterwarnings('ignore')
+
+# Load dataset
+df = pd.read_csv("Fragrance Dataset - COM7022 - [4037] (2).csv")
+df.info()
+df.head()
+df.isnull().sum()
+df.duplicated().sum()
+
+# Fill price from priceWithCurrency
+df['price'] = df['price'].fillna(
+    df['priceWithCurrency'].astype(str).str.replace(r'[^\d.]', '', regex=True).replace('', np.nan).astype(float))
+
+# Fill available from availableText
+df['available'] = df['available'].fillna(
+    df['availableText'].astype(str).str.extract(r'(\d+)')[0].astype(float))
+
+# Fill other numeric columns (excluding special ones) with median
+exclude_cols = ['price', 'priceWithCurrency', 'available', 'availableText']
+num_cols = df.select_dtypes(include=[np.number]).columns.difference(exclude_cols)
+df[num_cols] = df[num_cols].apply(lambda x: x.fillna(x.median()))
+
+# Check results
+print("Missing price:", df['price'].isna().sum())
+print("Missing available:", df['available'].isna().sum())
+
+# Fill categorical columns with mode (most frequent value)
+df['brand'] = df['brand'].fillna(df['brand'].mode()[0])
+df['type'] = df['type'].fillna(df['type'].mode()[0])
+
+# Fill lastUpdated nulls using forward fill
+df['lastUpdated'] = df['lastUpdated'].fillna(method='ffill')
+
+# Optional: Convert lastUpdated to datetime (handles multiple formats)
+df['lastUpdated'] = pd.to_datetime(df['lastUpdated'], errors='coerce', infer_datetime_format=True)
+
+# Check if nulls are gone
+print(df.isnull().sum())
+
+# Handling outliers using log function for object columns (just filling with mode)
+for col in df.select_dtypes(include=['object']).columns:
+    df[col] = df[col].fillna(df[col].mode()[0])
+
+# Get numerical columns
+numerical_columns = df.select_dtypes(include=[np.number]).columns
+
+# Drop duplicates
+df_cleaned = df.drop_duplicates()
+
+# Drop rows where key columns are missing
+key_columns = ['price', 'sold']
+df_cleaned_final = df_cleaned.dropna(subset=key_columns)
+
+# Log transform 'price' and 'sold'
+features_to_transform = ['price', 'sold']
+for feature in features_to_transform:
+    df_cleaned_final[f'{feature}_log'] = np.log1p(df_cleaned_final[feature])
+
+# Scaling
+standard_scaler = StandardScaler()
+X_standard_scaled = standard_scaler.fit_transform(df_cleaned_final[numerical_columns])
+
+# Create DataFrame
+df_standard_scaled = pd.DataFrame(X_standard_scaled, columns=numerical_columns, index=df_cleaned_final.index)
+
+# --- FIX NaNs BEFORE CLUSTERING ---
+# Ensure no NaNs remain in X for clustering
+X_standard_scaled = np.nan_to_num(X_standard_scaled, nan=0.0)
+df_standard_scaled = pd.DataFrame(X_standard_scaled, columns=numerical_columns, index=df_cleaned_final.index)
+# ---------------------------------
+
+# Elbow method
+X = df_standard_scaled.select_dtypes(include=[float, int])
+k_values = range(2, 11)
+inertia_values = []
+
+for k in k_values:
+    kmeans = KMeans(n_clusters=k, random_state=42, n_init=10)
+    kmeans.fit(X)
+    inertia_values.append(kmeans.inertia_)
+
+plt.figure(figsize=(8, 5))
+plt.plot(k_values, inertia_values, marker='o', linestyle='--')
+plt.title('Elbow Method for Optimal K')
+plt.xlabel('Number of Clusters (k)')
+plt.ylabel('Inertia (Within-Cluster Sum of Squares)')
+plt.xticks(k_values)
+plt.grid(True)
+plt.savefig('elbow_method_plot.png', dpi=900, bbox_inches='tight')
+plt.show()
+
+# KMeans model
+X = df_standard_scaled.select_dtypes(include=[float, int])
+k = 4
+kmeans = KMeans(n_clusters=k, random_state=42, n_init=10)
+kmeans_labels = kmeans.fit_predict(X)
+sil_score_kmeans = silhouette_score(X, kmeans_labels)
+db_index_kmeans = davies_bouldin_score(X, kmeans_labels)
+
+pca = PCA(n_components=2, random_state=42)
+X_pca = pca.fit_transform(X)
+
+plt.figure(figsize=(8, 6))
+plt.scatter(X_pca[:, 0], X_pca[:, 1], c=kmeans_labels, cmap='tab10', s=50)
+plt.title(f'K-Means Clustering (k={k})')
+plt.xlabel('PCA Component 1')
+plt.ylabel('PCA Component 2')
+plt.colorbar(label='Cluster')
+plt.grid(True)
+plt.savefig('kmeans_plot.png', dpi=900, bbox_inches='tight')
+plt.show()
+
+print(f"kmeans Silhouette Score: {sil_score_kmeans}")
+print(f"kmeans Davies-Bouldin Index: {db_index_kmeans}")
+
+# DBSCAN model
+dbscan = DBSCAN(eps=0.5, min_samples=5)
+db_labels = dbscan.fit_predict(X)
+
+# Number of clusters and noise points
+unique_labels = set(db_labels)
+n_clusters_db = len(unique_labels) - (1 if -1 in unique_labels else 0)
+n_noise = list(db_labels).count(-1)
+print(f"DBSCAN detected {n_clusters_db} clusters and {n_noise} noise points")
+
+# Silhouette and Davies-Bouldin score (excluding noise)
+mask_valid = db_labels != -1
+if len(set(db_labels[mask_valid])) > 1:
+    sil_score_db = silhouette_score(X[mask_valid], db_labels[mask_valid])
+    db_index_db = davies_bouldin_score(X[mask_valid], db_labels[mask_valid])
+else:
+    sil_score_db = None
+    db_index_db = None
+
+print(f"DBSCAN Silhouette Score: {sil_score_db}")
+print(f"DBSCAN Davies-Bouldin Index: {db_index_db}")
+
+# PCA for 2D visualization
+pca = PCA(n_components=2, random_state=42)
+X_pca = pca.fit_transform(X)
+
+# Plot DBSCAN clusters
+plt.figure(figsize=(8, 6))
+plt.scatter(X_pca[:, 0], X_pca[:, 1], c=db_labels, cmap='Set2', s=50)
+plt.title('DBSCAN Clustering')
+plt.xlabel('PCA Component 1')
+plt.ylabel('PCA Component 2')
+plt.colorbar(label='Cluster/Noise')
+plt.grid(True)
+plt.savefig('DBSCAN.png', dpi=900, bbox_inches='tight')
+plt.show()
